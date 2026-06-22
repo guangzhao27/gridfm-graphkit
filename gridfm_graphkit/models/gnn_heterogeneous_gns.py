@@ -50,19 +50,24 @@ class GNS_heterogeneous(nn.Module):
         self.task = args.task.task_name
         self.dropout = getattr(args.model, "dropout", 0.0)
         # How to pass messages on the gen<->bus relations:
-        #   "attention" (default): TransformerConv per relation (original behaviour).
-        #   "linear": plain Linear + scatter_add (gen->bus) / gather (bus->gen).
+        #   "attention" (default): TransformerConv on both relations (original).
+        #   "gen_linear": Linear + scatter_add on gen->bus only; bus->gen keeps
+        #       TransformerConv.
+        #   "linear": Linear on both gen->bus (scatter_add) and bus->gen (gather).
         # The gen<->bus attention is degenerate (bus->gen has a single source per
         # gen so its softmax is constant 1; gen->bus only matters for buses with
-        # 2+ gens), so "linear" is cheaper with equivalent expressivity.
-        # NOTE: switching modes changes the parameter set, so checkpoints are not
-        # interchangeable between "attention" and "linear".
+        # 2+ gens), so the linear variants are cheaper with equivalent
+        # expressivity. NOTE: switching modes changes the parameter set, so
+        # checkpoints are not interchangeable across modes.
         self.gen_bus_message = getattr(args.model, "gen_bus_message", "attention")
-        if self.gen_bus_message not in ("attention", "linear"):
+        if self.gen_bus_message not in ("attention", "gen_linear", "linear"):
             raise ValueError(
                 f"Unknown gen_bus_message '{self.gen_bus_message}'; "
-                "expected 'attention' or 'linear'.",
+                "expected 'attention', 'gen_linear', or 'linear'.",
             )
+        # Per-direction flags derived from the mode.
+        self.gen_to_bus_linear = self.gen_bus_message in ("gen_linear", "linear")
+        self.bus_to_gen_linear = self.gen_bus_message == "linear"
 
         # projections for each node type
         self.input_proj_bus = nn.Sequential(
@@ -119,7 +124,7 @@ class GNS_heterogeneous(nn.Module):
                     beta=True,
                 ),
             }
-            if self.gen_bus_message == "attention":
+            if not self.gen_to_bus_linear:
                 conv_dict[("gen", "connected_to", "bus")] = TransformerConv(
                     in_gen,
                     out_dim,
@@ -127,6 +132,11 @@ class GNS_heterogeneous(nn.Module):
                     dropout=self.dropout,
                     beta=True,
                 )
+            else:
+                # gen->bus: project each gen then scatter_add onto its bus.
+                self.gen_to_bus_lin.append(nn.Linear(in_gen, out_dim * self.heads))
+
+            if not self.bus_to_gen_linear:
                 conv_dict[("bus", "connected_to", "gen")] = TransformerConv(
                     in_bus,
                     out_dim,
@@ -134,9 +144,7 @@ class GNS_heterogeneous(nn.Module):
                     dropout=self.dropout,
                     beta=True,
                 )
-            else:  # "linear"
-                # gen->bus: project each gen then scatter_add onto its bus.
-                self.gen_to_bus_lin.append(nn.Linear(in_gen, out_dim * self.heads))
+            else:
                 # bus->gen: gather each gen's bus features then project.
                 self.bus_to_gen_lin.append(nn.Linear(in_bus, out_dim * self.heads))
 
@@ -181,11 +189,11 @@ class GNS_heterogeneous(nn.Module):
             last = self.num_layers - 1
             for p in self.norms_gen[last].parameters():
                 p.requires_grad = False
-            if self.gen_bus_message == "attention":
+            if not self.bus_to_gen_linear:
                 last_conv = self.layers[last].convs[("bus", "connected_to", "gen")]
                 for p in last_conv.parameters():
                     p.requires_grad = False
-            else:  # "linear": freeze the gen-directed message projection instead
+            else:  # bus->gen is linear: freeze its message projection instead
                 for p in self.bus_to_gen_lin[last].parameters():
                     p.requires_grad = False
 
@@ -232,21 +240,22 @@ class GNS_heterogeneous(nn.Module):
                 edge_attr_proj_dict,
             )
             out_bus = out_dict["bus"]  # [Nb, hidden_dim * heads]
-            if self.gen_bus_message == "attention":
-                out_gen = out_dict["gen"]  # [Ng, hidden_dim * heads]
-            else:
-                # "linear": HeteroConv only ran the bus<->bus relation. Add the
-                # gen->bus message (scatter_add of projected gens onto buses) and
-                # build the bus->gen message (gather each gen's bus, then project).
+            if self.gen_to_bus_linear:
+                # gen->bus message: scatter_add of projected gens onto buses
+                # (HeteroConv did not run this relation in the linear modes).
                 out_bus = out_bus + scatter_add(
                     self.gen_to_bus_lin[i](h_gen),
                     gen_to_bus_index,
                     dim=0,
                     dim_size=num_bus,
                 )
+            if self.bus_to_gen_linear:
+                # bus->gen message: gather each gen's bus features then project.
                 out_gen = self.bus_to_gen_lin[i](
                     h_bus.index_select(0, gen_to_bus_index),
                 )
+            else:
+                out_gen = out_dict["gen"]  # [Ng, hidden_dim * heads]
 
             out_bus = self.activation(self.norms_bus[i](out_bus))
             out_gen = self.activation(self.norms_gen[i](out_gen))
