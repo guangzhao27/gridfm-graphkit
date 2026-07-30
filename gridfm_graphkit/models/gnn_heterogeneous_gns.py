@@ -3,7 +3,7 @@ from torch import nn
 from torch_geometric.nn import HeteroConv, TransformerConv
 from gridfm_graphkit.io.registries import MODELS_REGISTRY
 from gridfm_graphkit.io.param_handler import get_physics_decoder
-from torch_scatter import scatter_add
+from torch_scatter import scatter_add, scatter_mean
 from gridfm_graphkit.models.utils import (
     ComputeBranchFlow,
     ComputeNodeInjection,
@@ -24,6 +24,77 @@ from gridfm_graphkit.datasets.globals import (
     MIN_PG,
     MAX_PG,
 )
+
+
+class ReducedTransformerConv(nn.Module):
+    """Reduced form of a ``TransformerConv`` (``concat=True``, ``beta=True``,
+    ``root_weight=True``, no edge features) that keeps the value, gated-root and
+    beta terms but drops the query/key projections.
+
+        msg  = aggregate(lin_value(src))     # gather (1 source) or scatter_add
+        x_r  = lin_skip(dst)
+        beta = sigmoid(lin_beta([msg, x_r, msg - x_r]))
+        out  = beta * x_r + (1 - beta) * msg
+
+    Two aggregation modes (select via ``num_dst``):
+      * gather  (``num_dst is None``): each destination has exactly ONE source,
+        so the attention softmax is constant 1 and lin_query/lin_key are dead.
+        This is **bit-exact** to ``TransformerConv`` (used for bus->gen: each gen
+        sits on one bus).
+      * scatter (``num_dst`` given): a destination may have 0, 1 or many sources
+        (used for gen->bus: a bus aggregates its generators). For a destination
+        with 0 or 1 source this is still **bit-exact** to ``TransformerConv``
+        (0 -> msg=0 -> beta*x_r; 1 -> msg=value). For 2+ sources the messages are
+        combined with ``agg``:
+          - ``"sum"`` (default): ``scatter_add`` — sums the messages.
+          - ``"mean"``: ``scatter_mean`` — averages the messages, closer to
+            attention's softmax-weighted mean and invariant to how many
+            generators share a bus. Still bit-exact for 0/1-source buses.
+
+    Versus a bare ``Linear`` on ``src``, this restores the gated root term
+    ``lin_skip(dst)`` + beta, so single-source contributions match attention
+    exactly. Versus full attention it removes only the provably-dead q/k weights.
+    """
+
+    def __init__(
+        self,
+        in_src: int,
+        in_dst: int,
+        out_channels: int,
+        agg: str = "sum",
+    ) -> None:
+        super().__init__()
+        if agg not in ("sum", "mean"):
+            raise ValueError(f"Unknown agg '{agg}'; expected 'sum' or 'mean'.")
+        self.agg = agg
+        self.lin_value = nn.Linear(in_src, out_channels, bias=True)
+        self.lin_skip = nn.Linear(in_dst, out_channels, bias=True)
+        self.lin_beta = nn.Linear(3 * out_channels, 1, bias=False)
+
+    def forward(
+        self,
+        src: torch.Tensor,
+        dst: torch.Tensor,
+        index: torch.Tensor,
+        num_dst: int = None,
+    ) -> torch.Tensor:
+        """src: source-node features [N_src, in_src]; dst: destination-node
+        features [N_dst, in_dst]; index: per-edge mapping. With ``num_dst is
+        None`` (gather) ``index`` gives each destination's single source
+        [N_dst]; otherwise (scatter) ``index`` gives each source's destination
+        [N_src] and messages are summed into ``num_dst`` destinations."""
+        val = self.lin_value(src)
+        if num_dst is None:
+            msg = val.index_select(0, index)
+        elif self.agg == "mean":
+            # average over the sources of each destination; empty destinations
+            # (no source) stay 0, single-source ones equal the value (bit-exact).
+            msg = scatter_mean(val, index, dim=0, dim_size=num_dst)
+        else:
+            msg = scatter_add(val, index, dim=0, dim_size=num_dst)
+        x_r = self.lin_skip(dst)
+        beta = torch.sigmoid(self.lin_beta(torch.cat([msg, x_r, msg - x_r], dim=-1)))
+        return beta * x_r + (1 - beta) * msg
 
 
 @MODELS_REGISTRY.register("GNS_heterogeneous")
@@ -49,25 +120,57 @@ class GNS_heterogeneous(nn.Module):
         self.heads = args.model.attention_head
         self.task = args.task.task_name
         self.dropout = getattr(args.model, "dropout", 0.0)
-        # How to pass messages on the gen<->bus relations:
+        # How to pass messages on the gen<->bus relations. The mode name spells
+        # out the DIRECTION that is replaced by a ReducedTransformerConv (value +
+        # gated root + beta, dropping only the dead query/key projections):
         #   "attention" (default): TransformerConv on both relations (original).
-        #   "gen_linear": Linear + scatter_add on gen->bus only; bus->gen keeps
-        #       TransformerConv.
-        #   "linear": Linear on both gen->bus (scatter_add) and bus->gen (gather).
-        # The gen<->bus attention is degenerate (bus->gen has a single source per
-        # gen so its softmax is constant 1; gen->bus only matters for buses with
-        # 2+ gens), so the linear variants are cheaper with equivalent
-        # expressivity. NOTE: switching modes changes the parameter set, so
-        # checkpoints are not interchangeable across modes.
-        self.gen_bus_message = getattr(args.model, "gen_bus_message", "attention")
-        if self.gen_bus_message not in ("attention", "gen_linear", "linear"):
+        #   "bus2gen_linear": ReducedTransformerConv on the bus->gen direction
+        #       only (gather); gen->bus keeps TransformerConv. This linearizes the
+        #       DEGENERATE direction (each gen has exactly one source bus, so the
+        #       bus->gen softmax is constant 1), so it is ~lossless and cheap.
+        #   "linear": ReducedTransformerConv on both directions.
+        # Legacy alias (deprecated): "bus_linear" -> "bus2gen_linear".
+        # NOTE: a "gen2bus_linear" mode (reduce ONLY gen->bus, keep attention on
+        # the degenerate bus->gen) was removed — it linearizes the meaningful
+        # direction while keeping attention where it is useless (backwards), so it
+        # has no practical use. The gen->bus reduction still exists as part of
+        # "linear" (and its sum/mean aggregation is set by `gen_bus_agg`).
+        # Degeneracy / equivalence: each gen has a single source bus, so the
+        # bus->gen softmax is constant 1 -> its reduced form is bit-exact to
+        # attention. The gen->bus direction (used by "linear") is bit-exact too
+        # for buses with 0/1 gen; only buses with 2+ gens differ (scatter sum/mean
+        # vs attention's softmax-weighted mean). NOTE: switching modes changes the
+        # parameter set, so checkpoints are not interchangeable across modes.
+        _LEGACY = {"bus_linear": "bus2gen_linear"}
+        _mode = getattr(args.model, "gen_bus_message", "attention")
+        self.gen_bus_message = _LEGACY.get(_mode, _mode)
+        if self.gen_bus_message not in (
+            "attention",
+            "bus2gen_linear",
+            "linear",
+        ):
             raise ValueError(
-                f"Unknown gen_bus_message '{self.gen_bus_message}'; "
-                "expected 'attention', 'gen_linear', or 'linear'.",
+                f"Unknown gen_bus_message '{self.gen_bus_message}'; expected "
+                "'attention', 'bus2gen_linear', or 'linear' "
+                "(legacy 'bus_linear' also accepted).",
             )
-        # Per-direction flags derived from the mode.
-        self.gen_to_bus_linear = self.gen_bus_message in ("gen_linear", "linear")
-        self.bus_to_gen_linear = self.gen_bus_message == "linear"
+        # Per-direction flags derived from the mode. Names describe the message
+        # direction: gen_to_bus_linear -> gen->bus reduced; bus_to_gen_linear ->
+        # bus->gen reduced.
+        self.gen_to_bus_linear = self.gen_bus_message == "linear"
+        self.bus_to_gen_linear = self.gen_bus_message in ("bus2gen_linear", "linear")
+
+        # How to combine multiple generators' messages onto a shared bus in the
+        # reduced gen->bus path: "sum" (scatter_add, default, original behavior)
+        # or "mean" (scatter_mean, averages the gens — closer to attention's
+        # softmax-weighted mean and invariant to gen count per bus). Only affects
+        # buses with 2+ gens; bit-exact to "sum" otherwise. No effect in
+        # "attention"/"bus2gen_linear" modes (gen->bus is not reduced there).
+        self.gen_bus_agg = getattr(args.model, "gen_bus_agg", "sum")
+        if self.gen_bus_agg not in ("sum", "mean"):
+            raise ValueError(
+                f"Unknown gen_bus_agg '{self.gen_bus_agg}'; expected 'sum' or 'mean'.",
+            )
 
         # projections for each node type
         self.input_proj_bus = nn.Sequential(
@@ -133,8 +236,17 @@ class GNS_heterogeneous(nn.Module):
                     beta=True,
                 )
             else:
-                # gen->bus: project each gen then scatter_add onto its bus.
-                self.gen_to_bus_lin.append(nn.Linear(in_gen, out_dim * self.heads))
+                # gen->bus: reduced TransformerConv with scatter_add over the
+                # gens of each bus (value + gated root + beta). Bit-exact to
+                # attention for buses with 0/1 gen; sums messages for 2+ gens.
+                self.gen_to_bus_lin.append(
+                    ReducedTransformerConv(
+                        in_gen,
+                        in_bus,
+                        out_dim * self.heads,
+                        agg=self.gen_bus_agg,
+                    ),
+                )
 
             if not self.bus_to_gen_linear:
                 conv_dict[("bus", "connected_to", "gen")] = TransformerConv(
@@ -145,8 +257,16 @@ class GNS_heterogeneous(nn.Module):
                     beta=True,
                 )
             else:
-                # bus->gen: gather each gen's bus features then project.
-                self.bus_to_gen_lin.append(nn.Linear(in_bus, out_dim * self.heads))
+                # bus->gen: each gen has exactly one source bus (degenerate
+                # attention). Reduced TransformerConv via gather is bit-exact to
+                # attention while dropping the dead query/key projections.
+                self.bus_to_gen_lin.append(
+                    ReducedTransformerConv(
+                        in_bus,
+                        in_gen,
+                        out_dim * self.heads,
+                    ),
+                )
 
             hetero_conv = HeteroConv(conv_dict, aggr="sum")
             self.layers.append(hetero_conv)
@@ -241,18 +361,22 @@ class GNS_heterogeneous(nn.Module):
             )
             out_bus = out_dict["bus"]  # [Nb, hidden_dim * heads]
             if self.gen_to_bus_linear:
-                # gen->bus message: scatter_add of projected gens onto buses
-                # (HeteroConv did not run this relation in the linear modes).
-                out_bus = out_bus + scatter_add(
-                    self.gen_to_bus_lin[i](h_gen),
+                # gen->bus message: reduced TransformerConv (scatter_add of gens
+                # onto buses); HeteroConv did not run this relation. Added to the
+                # bus-bus output, mirroring HeteroConv's per-relation sum.
+                out_bus = out_bus + self.gen_to_bus_lin[i](
+                    h_gen,
+                    h_bus,
                     gen_to_bus_index,
-                    dim=0,
-                    dim_size=num_bus,
+                    num_bus,
                 )
             if self.bus_to_gen_linear:
-                # bus->gen message: gather each gen's bus features then project.
+                # bus->gen message: reduced TransformerConv (gather each gen's
+                # single source bus), combined with the gen's own features.
                 out_gen = self.bus_to_gen_lin[i](
-                    h_bus.index_select(0, gen_to_bus_index),
+                    h_bus,
+                    h_gen,
+                    gen_to_bus_index,
                 )
             else:
                 out_gen = out_dict["gen"]  # [Ng, hidden_dim * heads]

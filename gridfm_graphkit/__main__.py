@@ -129,6 +129,13 @@ def main():
     train_parser.add_argument("--run_name", type=str, default="run")
     train_parser.add_argument("--log_dir", type=str, default="mlruns")
     train_parser.add_argument("--data_path", type=str, default="data")
+    train_parser.add_argument(
+        "--ckpt_path",
+        type=str,
+        default=None,
+        help="Resume training from a Lightning .ckpt (restores model, optimizer, "
+        "lr-scheduler and epoch); trains until config.training.epochs.",
+    )
     train_parser.add_argument("--compile", **_compile_kwargs)
     train_parser.add_argument("--bfloat16", **_bfloat16_kwargs)
     train_parser.add_argument("--tf32", **_tf32_kwargs)

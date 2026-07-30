@@ -27,3 +27,10 @@ scripts/
 mlflow_opf_datakit/
 to_del/
 b12b6627956a448588674ce7cbc08cb4/
+fe0721091a804ef9b3ffee0424030065/*
+mlflow/*
+uploaded_model/*
+*.out
+mlruns*/
+.claude/*
+*.sbatch

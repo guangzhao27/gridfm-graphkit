@@ -280,7 +280,29 @@ def main_cli(args):
         print("[device] WARNING: No GPU found, running on CPU only")
 
     if args.command == "train" or args.command == "finetune":
-        trainer.fit(model=model, datamodule=litGrid)
+        # Optional resume: restore model+optimizer+lr-scheduler+epoch from a
+        # Lightning .ckpt and continue until config.training.epochs.
+        ckpt_path = getattr(args, "ckpt_path", None)
+        if ckpt_path:
+            print(f"Resuming training from checkpoint: {ckpt_path}")
+            # A Lightning .ckpt embeds custom objects (NestedNamespace hparams,
+            # the normalizer, transforms, ...). torch>=2.6 defaults to
+            # weights_only=True, which rejects all of them. These checkpoints are
+            # produced by this code and are trusted, so force weights_only=False
+            # for the resume load (restores model+optimizer+scheduler+epoch).
+            _orig_torch_load = torch.load
+
+            def _torch_load_full(*a, **k):
+                k["weights_only"] = False
+                return _orig_torch_load(*a, **k)
+
+            torch.load = _torch_load_full
+            try:
+                trainer.fit(model=model, datamodule=litGrid, ckpt_path=ckpt_path)
+            finally:
+                torch.load = _orig_torch_load
+        else:
+            trainer.fit(model=model, datamodule=litGrid)
         if (
             report_performance
             and epoch_timer is not None
