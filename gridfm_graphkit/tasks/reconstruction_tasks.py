@@ -42,6 +42,9 @@ class ReconstructionTask(BaseTask):
     def forward(self, x_dict, edge_index_dict, edge_attr_dict, mask_dict):
         return self.model(x_dict, edge_index_dict, edge_attr_dict, mask_dict)
 
+    def on_train_epoch_start(self):
+        self.loss_fn.set_epoch(self.current_epoch)
+
     def shared_step(self, batch):
         output = self.forward(
             x_dict=batch.x_dict,
