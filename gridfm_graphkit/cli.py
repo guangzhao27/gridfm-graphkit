@@ -244,6 +244,9 @@ def main_cli(args):
     trainer_kwargs = {}
     if precision:
         trainer_kwargs["precision"] = precision
+    gradient_clip_val = getattr(config_args.training, "gradient_clip_val", None)
+    if gradient_clip_val:
+        trainer_kwargs["gradient_clip_val"] = gradient_clip_val
     profiler = getattr(args, "profiler", None)
 
     report_performance = getattr(args, "report_performance", False)
