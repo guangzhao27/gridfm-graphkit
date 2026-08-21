@@ -109,6 +109,16 @@ def main():
         default=False,
         help="Enable TF32 on Ampere+ GPUs via torch.set_float32_matmul_precision('high').",
     )
+    _ckpt_path_kwargs = dict(
+        type=str,
+        default=None,
+        help=(
+            "Resume training from a Lightning checkpoint (e.g. "
+            "<log_dir>/<exp_id>/<run_id>/checkpoints/last.ckpt). Restores model, "
+            "optimizer, LR scheduler and epoch counter. Also accepts 'last' to let "
+            "Lightning pick the most recent checkpoint it knows about."
+        ),
+    )
     _mp_context_kwargs = dict(
         dest="mp_context",
         type=str,
@@ -134,6 +144,7 @@ def main():
     train_parser.add_argument("--compile", **_compile_kwargs)
     train_parser.add_argument("--bfloat16", **_bfloat16_kwargs)
     train_parser.add_argument("--tf32", **_tf32_kwargs)
+    train_parser.add_argument("--ckpt_path", **_ckpt_path_kwargs)
     train_parser.add_argument(
         "--dataset_wrapper",
         type=str,
@@ -188,6 +199,7 @@ def main():
     finetune_parser.add_argument("--compile", **_compile_kwargs)
     finetune_parser.add_argument("--bfloat16", **_bfloat16_kwargs)
     finetune_parser.add_argument("--tf32", **_tf32_kwargs)
+    finetune_parser.add_argument("--ckpt_path", **_ckpt_path_kwargs)
     finetune_parser.add_argument(
         "--dataset_wrapper",
         type=str,

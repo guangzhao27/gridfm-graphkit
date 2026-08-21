@@ -11,6 +11,7 @@ from gridfm_graphkit.training.callbacks import (
     canonicalize_state_dict_keys,
 )
 import importlib
+import inspect
 import numpy as np
 import os
 import socket
@@ -160,11 +161,14 @@ def get_training_callbacks(args):
         filename=BEST_MODEL_FILENAME,
     )
 
+    # save_top_k must stay >= 1: Lightning skips `_save_topk_checkpoint` entirely
+    # when it is 0, which leaves `_last_global_step_saved` stale and silently
+    # suppresses `last.ckpt` as well - the file `--ckpt_path` resumes from.
     checkpoint_callback = ModelCheckpoint(
         monitor=BEST_CHECKPOINT_MONITOR,
         mode="min",
         save_last=True,
-        save_top_k=0,
+        save_top_k=1,
     )
 
     return [early_stop_callback, save_best_model_callback, checkpoint_callback]
@@ -301,7 +305,22 @@ def main_cli(args):
         print("[device] WARNING: No GPU found, running on CPU only")
 
     if args.command == "train" or args.command == "finetune":
-        trainer.fit(model=model, datamodule=litGrid)
+        ckpt_path = getattr(args, "ckpt_path", None)
+        fit_kwargs = {}
+        if ckpt_path is not None:
+            print(f"[resume] continuing training from {ckpt_path}")
+            # BaseTask.save_hyperparameters() puts the config namespace and the
+            # fitted normalizers into the checkpoint, so it cannot be read under
+            # torch's weights_only=True default (PyTorch >= 2.6). These are our
+            # own checkpoints, written by this same code path.
+            if "weights_only" in inspect.signature(trainer.fit).parameters:
+                fit_kwargs["weights_only"] = False
+        trainer.fit(
+            model=model,
+            datamodule=litGrid,
+            ckpt_path=ckpt_path,
+            **fit_kwargs,
+        )
         if (
             report_performance
             and epoch_timer is not None
