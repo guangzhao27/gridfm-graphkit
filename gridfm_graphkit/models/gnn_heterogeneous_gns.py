@@ -76,7 +76,7 @@ class ReducedTransformerConv(nn.Module):
         src: torch.Tensor,
         dst: torch.Tensor,
         index: torch.Tensor,
-        num_dst: int = None,
+        num_dst: int | None = None,
     ) -> torch.Tensor:
         """src: source-node features [N_src, in_src]; dst: destination-node
         features [N_dst, in_dst]; index: per-edge mapping. With ``num_dst is
