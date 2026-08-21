@@ -30,3 +30,7 @@ experiments/
 job_resources/
 scripts/*
 !scripts/process_hetero_dataset_parallel.py
+.claude/
+uploaded_model/
+*.sbatch
+mlrun*/
