@@ -1,0 +1,60 @@
+# Full-scale validation of the winning divergence fix (grilling session
+# 2026-07-31/08-01): 20% physics + gradient_clip_val + physics_warmup_epochs.
+# Diagnostic (40ep, combined fix) got test active res. 3.82 MW on seed1,
+# the seed known to get stuck without the fix. This is the 300-epoch,
+# full-recipe version (LR patience/decay from the case2k winning recipe).
+callbacks:
+  patience: 100
+  tol: 0
+task:
+  task_name: PowerFlow
+data:
+  baseMVA: 100
+  mask_value: 0.0
+  normalization: HeteroDataMVANormalizer
+  normalizer_preset:
+    baseMVA: 88.4
+    vn_kv_max: 500.0
+  networks:
+  - case10000_goc
+  scenarios:
+  - 20000
+  test_ratio: 0.1
+  val_ratio: 0.1
+  workers: 16
+  split_by_load_scenario_idx: true
+model:
+  attention_head: 8
+  edge_dim: 10
+  hidden_size: 12
+  input_bus_dim: 15
+  input_gen_dim: 6
+  output_bus_dim: 2
+  output_gen_dim: 1
+  num_layers: 12
+  type: GNS_heterogeneous
+optimizer:
+  beta1: 0.9
+  beta2: 0.999
+  learning_rate: 0.0005
+  lr_decay: 0.7
+  lr_patience: 5
+seed: 1
+training:
+  batch_size: 2
+  epochs: 300
+  gradient_clip_val: 1.0
+  physics_warmup_epochs: 15
+  loss_weights:
+  - 0.2
+  - 0.8
+  losses:
+  - LayeredWeightedPhysics
+  - MaskedBusMSE
+  loss_args:
+  - base_weight: 0.5
+  - {}
+  accelerator: auto
+  devices: auto
+  strategy: auto
+verbose: true
