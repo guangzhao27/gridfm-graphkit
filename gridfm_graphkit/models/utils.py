@@ -23,7 +23,30 @@ from gridfm_graphkit.datasets.globals import (
 
 
 class ComputeBranchFlow(nn.Module):
-    """Compute sending-end branch flows (Pf, Qf) for all branches."""
+    """Compute sending-end branch flows (Pf, Qf) for all branches.
+
+    Args:
+        max_admittance_magnitude (float, optional): if set, clamps the magnitude of each
+            branch's admittance pair (|Yff/Ytt|, |Yft/Ytf|) to this value before computing
+            flows, scaling the real/imaginary components down together so the R/X ratio
+            (phase) is preserved. Some networks contain near-zero-impedance branches
+            (closed-switch/bus-coupler modeling; r,x ~ 1e-5-1e-7) whose admittance Y=1/Z
+            reaches 10^4-10^5, far above a typical branch's -- a tiny voltage-prediction
+            error on such a branch gets amplified into a huge physics residual/gradient
+            (confirmed on case19402_goc: 26 such branches, absent from case10000_goc,
+            correlate with training instability once physics loss carries meaningful
+            weight). Defaults to None (no clamping, unchanged behavior).
+    """
+
+    def __init__(self, max_admittance_magnitude: float | None = None):
+        super().__init__()
+        self.max_admittance_magnitude = max_admittance_magnitude
+
+    @staticmethod
+    def _clamp_magnitude(r: torch.Tensor, i: torch.Tensor, max_mag: float):
+        mag = torch.sqrt(r * r + i * i)
+        scale = torch.clamp(max_mag / (mag + 1e-12), max=1.0)
+        return r * scale, i * scale
 
     def forward(self, bus_data, edge_index, edge_attr):
         from_idx, to_idx = edge_index
@@ -41,6 +64,14 @@ class ComputeBranchFlow(nn.Module):
         # Branch admittance components
         Yfftt_r, Yfftt_i = edge_attr[:, YFF_TT_R], edge_attr[:, YFF_TT_I]
         Yfttf_r, Yfttf_i = edge_attr[:, YFT_TF_R], edge_attr[:, YFT_TF_I]
+
+        if self.max_admittance_magnitude is not None:
+            Yfftt_r, Yfftt_i = self._clamp_magnitude(
+                Yfftt_r, Yfftt_i, self.max_admittance_magnitude,
+            )
+            Yfttf_r, Yfttf_i = self._clamp_magnitude(
+                Yfttf_r, Yfttf_i, self.max_admittance_magnitude,
+            )
 
         # Sending-end currents
         Ift_r = Yfftt_r * Vf_r - Yfftt_i * Vf_i + Yfttf_r * Vt_r - Yfttf_i * Vt_i

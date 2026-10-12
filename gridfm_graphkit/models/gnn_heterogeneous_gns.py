@@ -292,7 +292,10 @@ class GNS_heterogeneous(nn.Module):
 
         # mask param (kept similar to your original)
         self.activation = nn.LeakyReLU()
-        self.branch_flow_layer = ComputeBranchFlow()
+        max_admittance_magnitude = getattr(args.model, "max_admittance_magnitude", None)
+        self.branch_flow_layer = ComputeBranchFlow(
+            max_admittance_magnitude=max_admittance_magnitude,
+        )
         self.node_injection_layer = ComputeNodeInjection()
         self.node_residuals_layer = ComputeNodeResiduals()
         self.physics_decoder = get_physics_decoder(args)

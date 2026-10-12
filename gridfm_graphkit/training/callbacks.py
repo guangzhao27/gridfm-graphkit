@@ -5,8 +5,14 @@ import os
 import time
 import torch
 
-# Metric logged in validation_step as f"Validation {metric}" for layer_11_residual.
-BEST_CHECKPOINT_MONITOR = "Validation layer_11_residual"
+# Metric logged in validation_step as f"Validation {metric}" for layer_{num_layers-1}_residual
+# -- i.e. the model's actual FINAL layer, whatever num_layers is (was hardcoded to layer_11,
+# silently tracking an intermediate layer instead of the final one for any depth != 12).
+def best_checkpoint_monitor(num_layers: int) -> str:
+    """Metric name for the model's true final-layer residual, at any depth."""
+    return f"Validation layer_{num_layers - 1}_residual"
+
+
 LR_SCHEDULER_MONITOR = "Validation loss"
 BEST_MODEL_FILENAME = "best_model_state_dict.pt"
 COMPILE_STATE_DICT_PREFIX = "model._orig_mod."
@@ -129,6 +135,30 @@ class EpochTimerCallback(Callback):
         if t is None or t == 0 or self._last_batch_count == 0:
             return None
         return self._last_batch_count / t
+
+
+class GradNormLogger(Callback):
+    """Log the pre-clip global gradient L2 norm every training step.
+
+    Diagnostic aid: `on_before_optimizer_step` fires after backward() but before the
+    Trainer applies `gradient_clip_val`, so this captures the RAW gradient scale --
+    useful for telling apart "clipping is saving an otherwise-exploding update" from
+    "gradients are already reasonable and something else is unstable."
+    """
+
+    def on_before_optimizer_step(self, trainer, pl_module, optimizer):
+        total_sq = torch.zeros((), device=pl_module.device)
+        for p in pl_module.parameters():
+            if p.grad is not None:
+                total_sq = total_sq + p.grad.detach().float().pow(2).sum()
+        pl_module.log(
+            "train_grad_norm_preclip",
+            total_sq.sqrt(),
+            on_step=True,
+            on_epoch=False,
+            logger=True,
+            sync_dist=False,
+        )
 
 
 class SaveBestModelStateDict(Callback):

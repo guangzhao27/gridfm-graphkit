@@ -180,10 +180,23 @@ class MixedLoss(BaseLoss):
             physics-loss terms until the model has learned a stable supervised
             baseline. Defaults to no warmup (all weights constant at their target).
         warmup_epochs (int, optional): Number of epochs over which `warmup_indices`
-            weights ramp up. 0 disables warmup (default, unchanged behavior).
+            weights ramp up, once the ramp starts (see `delay_epochs`). 0 disables
+            warmup (default, unchanged behavior).
+        delay_epochs (int, optional): Number of epochs to train with `warmup_indices`
+            weights held at exactly 0.0 (pure supervised training) before the warmup
+            ramp begins. Epoch `delay_epochs` is the ramp's epoch 0, so the target
+            weight is reached at `delay_epochs + warmup_epochs`. Defaults to 0 (ramp
+            starts immediately at epoch 0, matching the original behavior).
     """
 
-    def __init__(self, loss_functions, weights, warmup_indices=None, warmup_epochs=0):
+    def __init__(
+        self,
+        loss_functions,
+        weights,
+        warmup_indices=None,
+        warmup_epochs=0,
+        delay_epochs=0,
+    ):
         super(MixedLoss, self).__init__()
 
         if len(loss_functions) != len(weights):
@@ -196,12 +209,14 @@ class MixedLoss(BaseLoss):
         self.weights = list(weights)
         self.warmup_indices = warmup_indices or []
         self.warmup_epochs = warmup_epochs
+        self.delay_epochs = delay_epochs
 
     def set_epoch(self, epoch):
         """Update ramped weights for the given (0-indexed) training epoch."""
         if not self.warmup_indices or self.warmup_epochs <= 0:
             return
-        alpha = min(1.0, (epoch + 1) / self.warmup_epochs)
+        ramp_epoch = epoch - self.delay_epochs
+        alpha = 0.0 if ramp_epoch < 0 else min(1.0, (ramp_epoch + 1) / self.warmup_epochs)
         for i in self.warmup_indices:
             self.weights[i] = self.target_weights[i] * alpha
 
@@ -259,10 +274,22 @@ class MixedLoss(BaseLoss):
 
 @LOSS_REGISTRY.register("LayeredWeightedPhysics")
 class LayeredWeightedPhysicsLoss(BaseLoss):
-    """Combine intermediate physics residuals using normalized geometric weights."""
+    """Combine intermediate physics residuals using normalized geometric weights.
+
+    Args:
+        skip_layers (list[int], optional): layer indices excluded from the weighted sum
+            (weight forced to 0) — e.g. an early layer whose residual is irreducibly large
+            and would otherwise dominate the loss purely by magnitude. Still logged for
+            monitoring, just not optimized against. Defaults to no skipping.
+        log_scale (bool, optional): weight log1p(residual) instead of the raw residual,
+            making each layer's contribution scale-invariant to its magnitude relative to
+            the others. Defaults to False (unchanged behavior).
+    """
     def __init__(self, loss_args, args) -> None:
         super().__init__()
         self.base_weight = loss_args.base_weight
+        self.skip_layers = set(getattr(loss_args, "skip_layers", None) or [])
+        self.log_scale = getattr(loss_args, "log_scale", False)
 
     def forward(
         self,
@@ -277,19 +304,22 @@ class LayeredWeightedPhysicsLoss(BaseLoss):
         total_loss = 0.0
         loss_details = {}
 
-        layer_keys = sorted(model.layer_residuals.keys())
-        L = len(layer_keys)
+        all_keys = sorted(model.layer_residuals.keys())
+        used_keys = [k for k in all_keys if k not in self.skip_layers]
+        L = len(used_keys)
 
-        # Compute raw weights (geometric decay)
+        # Compute raw weights (geometric decay) over the layers actually used
         raw_weights = [self.base_weight ** (L - idx - 1) for idx in range(L)]
 
         # Normalize so weights sum to 1
         weight_sum = sum(raw_weights)
-        norm_weights = [w / weight_sum for w in raw_weights]
+        norm_weights = {k: w / weight_sum for k, w in zip(used_keys, raw_weights)}
 
-        for key, weight in zip(layer_keys, norm_weights):
+        for key in all_keys:
             residual = model.layer_residuals[key]
-            total_loss = total_loss + weight * residual
+            weight = norm_weights.get(key, 0.0)
+            term = torch.log1p(residual) if self.log_scale else residual
+            total_loss = total_loss + weight * term
             loss_details[f"layer_{key}_residual"] = residual.item()
             loss_details[f"layer_{key}_weight"] = weight
 

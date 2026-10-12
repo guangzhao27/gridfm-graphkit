@@ -186,6 +186,13 @@ def main():
         action="store_true",
         help="Print the last training epoch time and a single test metric to stdout.",
     )
+    train_parser.add_argument(
+        "--log_grad_norm",
+        action="store_true",
+        help="Log the pre-clip global gradient L2 norm every training step "
+        "(metric 'train_grad_norm_preclip'). Diagnostic only -- off by default "
+        "since it adds a per-step logger write.",
+    )
     train_parser.add_argument("--mp_context", **_mp_context_kwargs)
 
     # ---- FINETUNE SUBCOMMAND ----

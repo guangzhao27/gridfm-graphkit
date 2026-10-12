@@ -5,7 +5,7 @@ import lightning as L
 from pytorch_lightning.utilities import rank_zero_only
 from lightning.pytorch.loggers import MLFlowLogger
 import torch
-from torch.optim.lr_scheduler import ReduceLROnPlateau
+from torch.optim.lr_scheduler import CosineAnnealingLR, ReduceLROnPlateau
 
 from gridfm_graphkit.training.callbacks import LR_SCHEDULER_MONITOR
 
@@ -119,11 +119,34 @@ class BaseTask(L.LightningModule, ABC):
             lr=self.args.optimizer.learning_rate,
             betas=(self.args.optimizer.beta1, self.args.optimizer.beta2),
         )
+        min_lr = getattr(self.args.optimizer, "min_lr", 0.0)
+        scheduler_name = getattr(self.args.optimizer, "scheduler", "plateau")
+
+        if scheduler_name == "cosine":
+            # Deterministic schedule: the LR at every epoch is known in advance and
+            # does not depend on validation-loss noise, unlike ReduceLROnPlateau.
+            self.scheduler = CosineAnnealingLR(
+                self.optimizer,
+                T_max=self.args.training.epochs,
+                eta_min=min_lr,
+            )
+            return {
+                "optimizer": self.optimizer,
+                "lr_scheduler": {"scheduler": self.scheduler, "interval": "epoch"},
+            }
+
+        if scheduler_name != "plateau":
+            raise ValueError(
+                f"Unknown optimizer.scheduler '{scheduler_name}'; expected "
+                "'plateau' or 'cosine'.",
+            )
+
         self.scheduler = ReduceLROnPlateau(
             self.optimizer,
             mode="min",
             factor=self.args.optimizer.lr_decay,
             patience=self.args.optimizer.lr_patience,
+            min_lr=min_lr,
         )
         return {
             "optimizer": self.optimizer,

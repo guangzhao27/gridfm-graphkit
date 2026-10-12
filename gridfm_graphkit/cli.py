@@ -2,10 +2,11 @@ from gridfm_graphkit.datasets.hetero_powergrid_datamodule import LitGridHeteroDa
 from gridfm_graphkit.io.param_handler import NestedNamespace
 from gridfm_graphkit.io.registries import DATASET_WRAPPER_REGISTRY
 from gridfm_graphkit.training.callbacks import (
-    BEST_CHECKPOINT_MONITOR,
+    best_checkpoint_monitor,
     BEST_MODEL_FILENAME,
     SaveBestModelStateDict,
     EpochTimerCallback,
+    GradNormLogger,
     adapt_state_dict_for_model,
     best_model_artifact_path,
     canonicalize_state_dict_keys,
@@ -147,8 +148,13 @@ def benchmark_cli(args):
 
 def get_training_callbacks(args):
     """Build the standard callback stack used for train/finetune runs."""
+    # Default to 12 (the prior hardcoded assumption) when args carries no model section,
+    # e.g. a minimal namespace built to unit-test checkpoint mechanics in isolation.
+    num_layers = getattr(getattr(args, "model", None), "num_layers", 12)
+    monitor = best_checkpoint_monitor(num_layers)
+
     early_stop_callback = EarlyStopping(
-        monitor=BEST_CHECKPOINT_MONITOR,
+        monitor=monitor,
         min_delta=args.callbacks.tol,
         patience=args.callbacks.patience,
         verbose=False,
@@ -156,7 +162,7 @@ def get_training_callbacks(args):
     )
 
     save_best_model_callback = SaveBestModelStateDict(
-        monitor=BEST_CHECKPOINT_MONITOR,
+        monitor=monitor,
         mode="min",
         filename=BEST_MODEL_FILENAME,
     )
@@ -165,7 +171,7 @@ def get_training_callbacks(args):
     # when it is 0, which leaves `_last_global_step_saved` stale and silently
     # suppresses `last.ckpt` as well - the file `--ckpt_path` resumes from.
     checkpoint_callback = ModelCheckpoint(
-        monitor=BEST_CHECKPOINT_MONITOR,
+        monitor=monitor,
         mode="min",
         save_last=True,
         save_top_k=1,
@@ -259,6 +265,8 @@ def main_cli(args):
     training_callbacks = get_training_callbacks(config_args)
     if epoch_timer is not None:
         training_callbacks = training_callbacks + [epoch_timer]
+    if getattr(args, "log_grad_norm", False):
+        training_callbacks = training_callbacks + [GradNormLogger()]
 
     _accelerator = config_args.training.accelerator
     _strategy = config_args.training.strategy

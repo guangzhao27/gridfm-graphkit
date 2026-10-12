@@ -104,6 +104,7 @@ def get_loss_function(args):
             raise ValueError(f"Unknown loss: {loss_name}")
 
     warmup_epochs = getattr(args.training, "physics_warmup_epochs", 0)
+    delay_epochs = getattr(args.training, "physics_delay_epochs", 0)
     warmup_indices = [
         i
         for i, loss_name in enumerate(args.training.losses)
@@ -115,6 +116,7 @@ def get_loss_function(args):
         weights=args.training.loss_weights,
         warmup_indices=warmup_indices,
         warmup_epochs=warmup_epochs,
+        delay_epochs=delay_epochs,
     )
 
 
